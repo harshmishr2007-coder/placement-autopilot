@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Placement Autopilot</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div>
+        <h1>Placement Autopilot</h1>
+        <p class="subtitle">Autonomous AI agent that researches a job posting and creates a company brief, tailored resume summary, cover email draft, and prep plan.</p>
+      </div>
+      <div id="run-status-badge" class="badge badge-idle" aria-live="polite">
+        <span class="status-icon" aria-hidden="true">&#9679;</span>
+        <span id="run-status-text">Idle</span>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="layout-grid" tabindex="-1">
+    <section class="panel input-panel" aria-labelledby="input-heading">
+      <h2 id="input-heading">Application inputs</h2>
+
+      <div id="error-banner" class="alert alert-error" role="alert" hidden>
+        <span class="status-icon" aria-hidden="true">!</span>
+        <span id="error-message"></span>
+      </div>
+
+      <form id="run-form" novalidate>
+        <div class="field">
+          <label for="job-url">Job posting URL</label>
+          <input
+            id="job-url"
+            name="job_url"
+            type="url"
+            required
+            maxlength="2000"
+            placeholder="https://company.com/careers/role"
+            autocomplete="url"
+            aria-describedby="job-url-hint"
+          >
+          <p id="job-url-hint" class="field-hint">Public http:// or https:// job posting link (max 2000 characters).</p>
+        </div>
+
+        <div class="field">
+          <label for="resume-text">Resume text</label>
+          <textarea
+            id="resume-text"
+            name="resume_text"
+            rows="10"
+            required
+            minlength="10"
+            maxlength="8000"
+            placeholder="Paste your resume text here..."
+            aria-describedby="resume-hint"
+          ></textarea>
+          <p id="resume-hint" class="field-hint">10 to 8000 characters. Used strictly as factual source material.</p>
+        </div>
+
+        <div class="actions">
+          <button id="run-btn" type="submit" class="btn btn-primary">Run agent</button>
+        </div>
+      </form>
+
+      <hr class="divider">
+
+      <form id="deadline-form" class="deadline-box" novalidate>
+        <div class="field">
+          <label for="deadline-days">Change deadline (days)</label>
+          <div class="inline-controls">
+            <input
+              id="deadline-days"
+              name="deadline_days"
+              type="number"
+              min="1"
+              max="90"
+              value="5"
+              required
+              aria-describedby="deadline-hint"
+            >
+            <button id="update-btn" type="button" class="btn btn-secondary" disabled>Update plan</button>
+          </div>
+          <p id="deadline-hint" class="field-hint">Enabled only while a run is active.</p>
+        </div>
+      </form>
+    </section>
+
+    <div class="right-column">
+      <section class="panel trace-panel" aria-labelledby="trace-heading">
+        <div class="section-header">
+          <h2 id="trace-heading">Live agent trace</h2>
+          <span id="trace-count" class="meta-text">0 events</span>
+        </div>
+
+        <div id="trace-empty" class="empty-state">
+          No run started yet. Enter a job posting URL and resume text, then select Run agent.
+        </div>
+
+        <ol
+          id="trace-list"
+          class="trace-list"
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions text"
+          aria-label="Live agent trace"
+        ></ol>
+      </section>
+
+      <section class="panel results-panel" aria-labelledby="results-heading">
+        <div class="section-header results-header">
+          <h2 id="results-heading">Results</h2>
+          <div class="email-approval-bar">
+            <span id="critic-score-badge" class="badge badge-idle" hidden>
+              <span class="status-icon" aria-hidden="true">&#9733;</span>
+              <span id="critic-score-text">Critic: --/10</span>
+            </span>
+            <span id="email-status-badge" class="badge badge-draft">
+              <span class="status-icon" aria-hidden="true">&#9675;</span>
+              <span id="email-status-text">Draft, not approved</span>
+            </span>
+            <button id="approve-btn" type="button" class="btn btn-success" disabled>Approve email</button>
+          </div>
+        </div>
+
+        <div class="tablist" role="tablist" aria-label="Generated deliverables">
+          <button
+            id="tab-brief"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-brief"
+            tabindex="0"
+          >
+            Company brief
+          </button>
+          <button
+            id="tab-resume"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-resume"
+            tabindex="-1"
+          >
+            Resume summary
+          </button>
+          <button
+            id="tab-email"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-email"
+            tabindex="-1"
+          >
+            Cover email
+          </button>
+          <button
+            id="tab-plan"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-plan"
+            tabindex="-1"
+          >
+            Prep plan
+          </button>
+        </div>
+
+        <div id="panel-brief" class="tab-panel" role="tabpanel" aria-labelledby="tab-brief" tabindex="0">
+          <pre id="content-brief" class="deliverable-content is-empty">Company brief will appear here once generated.</pre>
+        </div>
+
+        <div id="panel-resume" class="tab-panel" role="tabpanel" aria-labelledby="tab-resume" tabindex="0" hidden>
+          <pre id="content-resume" class="deliverable-content is-empty">Tailored resume summary will appear here once generated.</pre>
+        </div>
+
+        <div id="panel-email" class="tab-panel" role="tabpanel" aria-labelledby="tab-email" tabindex="0" hidden>
+          <pre id="content-email" class="deliverable-content is-empty">Cover email draft will appear here once generated.</pre>
+        </div>
+
+        <div id="panel-plan" class="tab-panel" role="tabpanel" aria-labelledby="tab-plan" tabindex="0" hidden>
+          <pre id="content-plan" class="deliverable-content is-empty">Preparation plan will appear here once generated.</pre>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

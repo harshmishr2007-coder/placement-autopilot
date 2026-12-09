@@ -81,12 +81,14 @@ class RunSession:
         *,
         job_url: str,
         resume_text: str = "",
+        job_description: str = "",
         deadline_days: int = DEFAULT_DEADLINE_DAYS,
         run_id: str | None = None,
     ) -> None:
         self.run_id = run_id or uuid.uuid4().hex
         self.job_url = job_url
         self.resume_text = resume_text
+        self.job_description = job_description.strip()
         self.deadline_days = deadline_days
         self.status: str = "pending"
         self.events: list[AgentEvent] = []
@@ -513,15 +515,25 @@ class PlacementAgent:
         deadline_days: int,
         research_notes: str,
         gathered_context: list[str],
+        job_details_available: bool = True,
         session: RunSession | None = None,
         step: int = 0,
     ) -> Deliverables:
         """Generate all four deliverables in a single structured-JSON model call."""
         context_block = "\n\n".join(gathered_context)[:10_000]
+        honesty_rule = ""
+        if not job_details_available:
+            honesty_rule = (
+                "\nCRITICAL HONESTY RULE: The job details could not be read from the URL and no "
+                "job description text was provided. Clearly state in company_brief that the job "
+                "details could not be read, and DO NOT invent any company facts, products, or "
+                "job requirements.\n"
+            )
         prompt = (
             "Generate the complete job application package in a single JSON object.\n"
             f"Job Posting URL: {job_url}\n"
-            f"Prep Plan Duration: {deadline_days} days (Day 1 through Day {deadline_days})\n\n"
+            f"Prep Plan Duration: {deadline_days} days (Day 1 through Day {deadline_days})\n"
+            f"{honesty_rule}\n"
             f"Candidate Resume (use strictly factual skills/experience; never invent facts):\n"
             f"{resume_text}\n\n"
             f"Research Notes:\n{research_notes[:3000]}\n\n"
@@ -539,7 +551,18 @@ class PlacementAgent:
             session=session,
             step=step,
         )
-        return Deliverables(**data)
+        deliverables = Deliverables(**data)
+        if not job_details_available:
+            brief_lower = deliverables.company_brief.lower()
+            if "could not be read" not in brief_lower and "unavailable" not in brief_lower:
+                notice = (
+                    "Note: Job details could not be read from the provided URL, and no job "
+                    "description text was pasted. No company facts were invented.\n\n"
+                )
+                deliverables = deliverables.model_copy(
+                    update={"company_brief": notice + deliverables.company_brief}
+                )
+        return deliverables
 
     async def _evaluate_with_critic(
         self,
@@ -721,9 +744,16 @@ class PlacementAgent:
             },
         )
 
+        has_pasted_jd = bool(session.job_description)
+        jd_note = (
+            "\nOptional Pasted Job Description is available as fallback if read_page fails.\n"
+            if has_pasted_jd
+            else ""
+        )
         initial_prompt = (
             f"Job Posting URL: {session.job_url}\n"
-            f"Prep Plan Deadline: {session.deadline_days} days\n\n"
+            f"Prep Plan Deadline: {session.deadline_days} days\n"
+            f"{jd_note}\n"
             f"Candidate Resume:\n{session.resume_text}\n\n"
             "Start by calling read_page on the job posting URL, then optionally search_web, "
             "and call finish(research_notes) as soon as you have enough context."
@@ -733,11 +763,16 @@ class PlacementAgent:
         ]
 
         gathered_context: list[str] = []
+        if has_pasted_jd:
+            gathered_context.append(f"Pasted Job Description:\n{session.job_description}")
         research_notes = ""
         search_calls = 0
         empty_search_calls = 0
         search_disabled = False
         time_budget_hit = False
+        page_read_ok = False
+        page_read_failed = False
+        unavailable_noted = False
 
         try:
             for step in range(1, self.settings.max_steps + 1):
@@ -852,11 +887,50 @@ class PlacementAgent:
                             fc_args,
                             run_output_dir=run_output_dir,
                         )
-                        if fc_name == "read_page" and "content" in result:
-                            gathered_context.append(
-                                f"Page {result.get('url', '')} ({result.get('title', '')}):\n"
-                                f"{result.get('content', '')}"
-                            )
+                        if fc_name == "read_page":
+                            content_text = str(result.get("content", "")).strip()
+                            if "error" in result or not content_text:
+                                page_read_failed = True
+                                if has_pasted_jd:
+                                    session.emit(
+                                        "plan",
+                                        step=step,
+                                        data={
+                                            "fallback_used": "job_description",
+                                            "message": (
+                                                "Job URL fetch failed or was blocked; using pasted job description text."
+                                            ),
+                                        },
+                                    )
+                                    result["fallback_job_description"] = session.job_description
+                                    result["note"] = (
+                                        "Job URL could not be read; use the provided job description text "
+                                        "and call finish(research_notes)."
+                                    )
+                                else:
+                                    unavailable_noted = True
+                                    session.emit(
+                                        "plan",
+                                        step=step,
+                                        data={
+                                            "job_details_unavailable": True,
+                                            "message": (
+                                                "Job details could not be read from the URL and no job description "
+                                                "text was provided. Continuing without inventing company facts."
+                                            ),
+                                        },
+                                    )
+                                    result["note"] = (
+                                        "Job details could not be read and no job description text was provided. "
+                                        "Do not invent company facts; call finish(research_notes)."
+                                    )
+                            else:
+                                page_read_ok = True
+                                page_read_failed = False
+                                gathered_context.append(
+                                    f"Page {result.get('url', '')} ({result.get('title', '')}):\n"
+                                    f"{content_text}"
+                                )
                         elif fc_name == "save_output" and result.get("saved"):
                             saved_name = str(result.get("name", ""))
                             field_name = _OUTPUT_FIELD_MAP.get(saved_name)
@@ -881,6 +955,22 @@ class PlacementAgent:
                 if tool_response_parts:
                     contents.append(types.Content(role="user", parts=tool_response_parts))
 
+            job_details_available = page_read_ok or has_pasted_jd or bool(gathered_context)
+            if not page_read_failed and not gathered_context and research_notes:
+                job_details_available = True
+            if not job_details_available and not unavailable_noted:
+                session.emit(
+                    "plan",
+                    step=len(session.events),
+                    data={
+                        "job_details_unavailable": True,
+                        "message": (
+                            "Job details could not be read from the URL and no job description "
+                            "text was provided. Continuing without inventing company facts."
+                        ),
+                    },
+                )
+
             draft_step = len(session.events)
             deliverables = await self._draft_deliverables(
                 job_url=session.job_url,
@@ -888,6 +978,7 @@ class PlacementAgent:
                 deadline_days=session.deadline_days,
                 research_notes=research_notes,
                 gathered_context=gathered_context,
+                job_details_available=job_details_available,
                 session=session,
                 step=draft_step,
             )

@@ -153,6 +153,44 @@ def test_read_page_blocks_redirect_to_localhost(monkeypatch: pytest.MonkeyPatch)
         read_page("https://example.com/redirect")
 
 
+def test_read_page_uses_browser_user_agent_and_retries_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+    seen_headers: list[dict[str, str]] = []
+    attempts = 0
+    sleep_calls: list[float] = []
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, headers: dict[str, str] | None = None) -> _FakeStreamResponse:
+            nonlocal attempts
+            attempts += 1
+            seen_headers.append(headers or {})
+            if attempts == 1:
+                return _FakeStreamResponse(status_code=503)
+            return _FakeStreamResponse(chunks=[b"<html><body><p>Recovered job posting content.</p></body></html>"])
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    result = read_page(
+        "https://example.com/jobs/retry",
+        sleep_fn=lambda d: sleep_calls.append(d),
+    )
+    assert attempts == 2
+    assert sleep_calls == [0.5]
+    assert seen_headers[0]["User-Agent"].startswith("Mozilla/5.0")
+    assert "Recovered job posting content." in result["content"]
+
+
 def test_search_web_uses_gemini_grounding_and_json_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

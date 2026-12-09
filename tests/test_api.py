@@ -110,6 +110,9 @@ def test_frontend_static_files_served_at_root(tmp_path: Path) -> None:
     assert "Draft, not approved" in html
     assert "critic-score-badge" in html
     assert "Autonomous AI agent" in html
+    assert '<label for="job-description">Job description text (optional)</label>' in html
+    assert 'id="job-description"' in html
+    assert 'maxlength="6000"' in html
 
     css_resp = client.get("/styles.css")
     assert css_resp.status_code == 200
@@ -165,6 +168,19 @@ def test_run_rejects_non_http_url_and_oversized_inputs(tmp_path: Path) -> None:
         json={"job_url": long_url, "resume_text": "Python FastAPI engineer with 4 years experience."},
     )
     assert resp_long_url.status_code == 422
+
+    long_jd = "Job duties. " * 600
+    assert len(long_jd) > 6000
+    resp_long_jd = client.post(
+        "/run",
+        json={
+            "job_url": "https://acme.dev/jobs/1",
+            "job_description": long_jd,
+            "resume_text": "Python FastAPI engineer with 4 years experience.",
+        },
+    )
+    assert resp_long_jd.status_code == 422
+    assert long_jd[:100] not in resp_long_jd.text
 
 
 def test_security_headers_cors_and_rate_limit(tmp_path: Path) -> None:

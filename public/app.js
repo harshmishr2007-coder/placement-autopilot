@@ -29,6 +29,7 @@
   const elements = {
     runForm: document.getElementById("run-form"),
     jobUrl: document.getElementById("job-url"),
+    jobDescription: document.getElementById("job-description"),
     resumeText: document.getElementById("resume-text"),
     runBtn: document.getElementById("run-btn"),
     deadlineDays: document.getElementById("deadline-days"),
@@ -433,12 +434,18 @@
     clearError();
 
     const jobUrl = elements.jobUrl.value.trim();
+    const jobDescription = elements.jobDescription ? elements.jobDescription.value.trim() : "";
     const resumeText = elements.resumeText.value.trim();
     const deadlineDays = Number.parseInt(elements.deadlineDays.value, 10) || 5;
 
     if (!jobUrl || !/^https?:\/\//i.test(jobUrl) || jobUrl.length > 2000) {
       showError("Please enter a valid public http:// or https:// job posting URL (max 2000 characters).");
       elements.jobUrl.focus();
+      return;
+    }
+    if (jobDescription.length > 6000) {
+      showError("Job description text must be at most 6000 characters.");
+      elements.jobDescription.focus();
       return;
     }
     if (resumeText.length < 10 || resumeText.length > 8000) {
@@ -462,6 +469,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           job_url: jobUrl,
+          job_description: jobDescription,
           resume_text: resumeText,
           deadline_days: deadlineDays,
         }),

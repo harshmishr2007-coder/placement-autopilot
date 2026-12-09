@@ -6,6 +6,8 @@ import ipaddress
 import os
 import re
 import socket
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
@@ -37,7 +39,11 @@ _BLOCKED_HOSTNAMES = {
 }
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-_USER_AGENT = "PlacementAutopilot/1.0 (+https://example.invalid)"
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_USER_AGENT = _BROWSER_USER_AGENT
 
 
 class ToolValidationError(ValueError):
@@ -151,7 +157,11 @@ def _fetch_url_safely(
 ) -> tuple[bytes, str, str, bool]:
     """Fetch ``url`` with manual redirect validation, timeout, and byte limit."""
     current_url = validate_url(url)
-    headers = {"User-Agent": _USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain,*/*"}
+    headers = {
+        "User-Agent": _BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
         for _ in range(max_redirects + 1):
@@ -170,6 +180,15 @@ def _fetch_url_safely(
                 return raw_bytes, content_type, current_url, truncated
 
     raise ToolValidationError(f"Exceeded maximum redirects ({max_redirects}).")
+
+
+def _is_transient_fetch_error(exc: httpx.HTTPError) -> bool:
+    """Return True if an HTTP fetch error is transient and worth one retry."""
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {429, 500, 502, 503, 504}
+    return False
 
 
 def _extract_readable_text(raw_bytes: bytes, content_type: str) -> tuple[str, str]:
@@ -199,24 +218,43 @@ def read_page(
     timeout: float = HTTP_TIMEOUT_SECONDS,
     max_bytes: int = MAX_PAGE_BYTES,
     max_chars: int = MAX_PAGE_TEXT_CHARS,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Fetch a public HTTP(S) web page and extract bounded readable text.
+    """Fetch a public HTTP(S) web page (with one transient retry) and extract readable text.
 
     Args:
         url: Target http(s) URL to read.
         timeout: Request timeout in seconds (defaults to 10s).
         max_bytes: Maximum raw response bytes to download.
         max_chars: Maximum extracted text characters to return.
+        sleep_fn: Optional sleep function used before the single retry.
 
     Returns:
         Dictionary containing final ``url``, ``title``, ``content``,
         ``bytes_read``, and ``truncated`` flag.
     """
-    raw_bytes, content_type, final_url, byte_truncated = _fetch_url_safely(
-        url,
-        timeout=timeout,
-        max_bytes=max_bytes,
-    )
+    sleeper = sleep_fn or time.sleep
+    last_exc: httpx.HTTPError | None = None
+    for attempt in range(2):
+        try:
+            raw_bytes, content_type, final_url, byte_truncated = _fetch_url_safely(
+                url,
+                timeout=timeout,
+                max_bytes=max_bytes,
+            )
+            break
+        except ToolValidationError:
+            raise
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            if attempt == 0 and _is_transient_fetch_error(exc):
+                sleeper(0.5)
+                continue
+            raise
+    else:
+        assert last_exc is not None
+        raise last_exc
+
     title, text = _extract_readable_text(raw_bytes, content_type)
     char_truncated = len(text) > max_chars
     if char_truncated:

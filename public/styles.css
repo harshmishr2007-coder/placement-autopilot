@@ -186,7 +186,11 @@ textarea {
 
 textarea {
   resize: vertical;
-  min-height: 11rem;
+  min-height: 6.5rem;
+}
+
+#resume-text {
+  min-height: 10.5rem;
 }
 
 .field-hint {

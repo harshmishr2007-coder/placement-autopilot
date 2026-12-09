@@ -49,6 +49,19 @@
         </div>
 
         <div class="field">
+          <label for="job-description">Job description text (optional)</label>
+          <textarea
+            id="job-description"
+            name="job_description"
+            rows="5"
+            maxlength="6000"
+            placeholder="Optional: paste the job description if the link is behind a login wall..."
+            aria-describedby="job-description-hint"
+          ></textarea>
+          <p id="job-description-hint" class="field-hint">Optional fallback (max 6000 characters) used if the job URL cannot be fetched.</p>
+        </div>
+
+        <div class="field">
           <label for="resume-text">Resume text</label>
           <textarea
             id="resume-text"

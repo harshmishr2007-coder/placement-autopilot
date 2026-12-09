@@ -653,3 +653,89 @@ def test_gemini_api_key_read_only_from_env_and_never_logged(
         settings = Settings.from_env()
         assert secret not in repr(settings)
     assert secret not in caplog.text
+
+
+def test_failed_url_fetch_uses_pasted_job_description(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def blocked_read_page(url: str, **kw: Any) -> dict[str, Any]:
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(403, request=req)
+        raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
+
+    monkeypatch.setattr("app.agent.read_page", blocked_read_page)
+
+    seen_draft_prompts: list[str] = []
+
+    def handler(idx: int, model: str, contents: Any, config: Any) -> Any:
+        if idx == 0:
+            return _make_fc_response(name="read_page", args={"url": "https://linkedin.com/jobs/view/123"})
+        if idx == 1:
+            fn_resp = contents[-1].parts[0].function_response.response["result"]
+            assert "fallback_job_description" in fn_resp
+            assert "Senior FastAPI Engineer at Acme" in fn_resp["fallback_job_description"]
+            return _make_fc_response(name="finish", args={"research_notes": "Used pasted JD."})
+        if idx == 2:
+            seen_draft_prompts.append(str(contents))
+            assert "Senior FastAPI Engineer at Acme" in str(contents)
+            return _make_json_response(
+                {
+                    "company_brief": "Acme is hiring a Senior FastAPI Engineer.",
+                    "tailored_resume_summary": "Matches FastAPI requirements.",
+                    "cover_email_draft": "Dear Acme hiring team...",
+                    "prep_plan": "Day 1-5 FastAPI prep",
+                }
+            )
+        return _make_json_response({"score": 8, "weaknesses": []})
+
+    agent = PlacementAgent(settings=Settings(output_dir=tmp_path), client=FakeGeminiClient(handler))
+    session = RunSession(
+        job_url="https://linkedin.com/jobs/view/123",
+        job_description="Senior FastAPI Engineer at Acme building distributed APIs.",
+        resume_text="Python and FastAPI engineer with 4 years experience.",
+    )
+    result = asyncio.run(agent.run(session))
+    assert session.status == "completed"
+    assert "Acme" in result.company_brief
+    assert any(e.type == "plan" and e.data.get("fallback_used") == "job_description" for e in session.events)
+    assert len(seen_draft_prompts) == 1
+
+
+def test_failed_url_without_pasted_jd_reports_unavailable_and_does_not_invent_facts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def blocked_read_page(url: str, **kw: Any) -> dict[str, Any]:
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(403, request=req)
+        raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
+
+    monkeypatch.setattr("app.agent.read_page", blocked_read_page)
+
+    def handler(idx: int, model: str, contents: Any, config: Any) -> Any:
+        if idx == 0:
+            return _make_fc_response(name="read_page", args={"url": "https://linkedin.com/jobs/view/999"})
+        if idx == 1:
+            return _make_fc_response(name="finish", args={"research_notes": "Job URL could not be read."})
+        if idx == 2:
+            assert "DO NOT invent any company facts" in str(contents)
+            return _make_json_response(
+                {
+                    "company_brief": "Target company summary.",
+                    "tailored_resume_summary": "Python FastAPI engineer.",
+                    "cover_email_draft": "Hello Hiring Team...",
+                    "prep_plan": "Day 1-5 general Python prep",
+                }
+            )
+        return _make_json_response({"score": 8, "weaknesses": []})
+
+    agent = PlacementAgent(settings=Settings(output_dir=tmp_path), client=FakeGeminiClient(handler))
+    session = RunSession(
+        job_url="https://linkedin.com/jobs/view/999",
+        resume_text="Python and FastAPI engineer with 4 years experience.",
+    )
+    result = asyncio.run(agent.run(session))
+    assert session.status == "completed"
+    assert any(e.type == "plan" and e.data.get("job_details_unavailable") is True for e in session.events)
+    assert "could not be read" in result.company_brief.lower()

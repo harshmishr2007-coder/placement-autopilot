@@ -22,6 +22,7 @@ from app.agent import Deliverables, PlacementAgent, RunSession
 from app.config import (
     DEFAULT_DEADLINE_DAYS,
     MAX_DEADLINE_DAYS,
+    MAX_JOB_DESCRIPTION_CHARS,
     MAX_JOB_URL_CHARS,
     MAX_RESUME_CHARS,
     MIN_DEADLINE_DAYS,
@@ -83,6 +84,7 @@ class RunRequest(BaseModel):
     """Input payload to start a stateless Placement Autopilot run."""
 
     job_url: str = Field(..., min_length=1, max_length=MAX_JOB_URL_CHARS)
+    job_description: str = Field(default="", max_length=MAX_JOB_DESCRIPTION_CHARS)
     resume_text: str = Field(..., min_length=10, max_length=MAX_RESUME_CHARS)
     deadline_days: int = Field(
         default=DEFAULT_DEADLINE_DAYS,
@@ -94,6 +96,17 @@ class RunRequest(BaseModel):
     @classmethod
     def validate_http_scheme(cls, value: str) -> str:
         return _validate_http_url(value)
+
+    @field_validator("job_description")
+    @classmethod
+    def validate_job_description_length(cls, value: str) -> str:
+        """Trim optional job description and enforce 6000-character cap."""
+        cleaned = value.strip()
+        if len(cleaned) > MAX_JOB_DESCRIPTION_CHARS:
+            raise ValueError(
+                f"job_description must be at most {MAX_JOB_DESCRIPTION_CHARS} characters."
+            )
+        return cleaned
 
     @field_validator("resume_text")
     @classmethod
@@ -233,6 +246,7 @@ def create_app(agent: PlacementAgent | None = None) -> FastAPI:
 
         session = RunSession(
             job_url=payload.job_url,
+            job_description=payload.job_description,
             resume_text=payload.resume_text,
             deadline_days=payload.deadline_days,
         )

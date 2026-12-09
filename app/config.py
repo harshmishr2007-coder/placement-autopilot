@@ -7,18 +7,20 @@ variables and are never logged or exposed in string representations.
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-MODEL_PRIMARY = "gemini-3.6-flash"
-MODEL_FALLBACK = "gemini-3.5-flash-lite"
+MODEL_PRIMARY = "gemini-3.5-flash-lite"
+MODEL_FALLBACK = "gemini-3.6-flash"
 
 # Backwards-compatible aliases
 DEFAULT_GEMINI_MODEL = MODEL_PRIMARY
 FALLBACK_GEMINI_MODEL = MODEL_FALLBACK
 
-MAX_AGENT_STEPS = 12
-MAX_SEARCH_CALLS = 3
+MAX_AGENT_STEPS = 8
+MAX_SEARCH_CALLS = 2
+TIME_BUDGET_SECONDS = 35.0
 CRITIC_PASS_THRESHOLD = 7
 DEFAULT_DEADLINE_DAYS = 5
 MIN_DEADLINE_DAYS = 1
@@ -39,10 +41,20 @@ DEFAULT_ALLOWED_ORIGINS = (
     "http://localhost:8080",
 )
 MAX_PAGE_BYTES = 512 * 1024  # 512 KB cap per downloaded page
-MAX_PAGE_TEXT_CHARS = 15_000
+MAX_PAGE_TEXT_CHARS = 6000
 MAX_SEARCH_RESULTS = 5
 MAX_REDIRECTS = 5
 MAX_OUTPUT_TEXT_CHARS = 200_000
+
+
+def _default_output_dir() -> Path:
+    """Resolve a writable output directory (uses /tmp on Vercel serverless)."""
+    explicit = os.environ.get("OUTPUT_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    if os.environ.get("VERCEL"):
+        return Path(tempfile.gettempdir()) / "placement_autopilot_outputs"
+    return Path("outputs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +65,7 @@ class Settings:
     model_fallback: str = MODEL_FALLBACK
     max_steps: int = MAX_AGENT_STEPS
     max_search_calls: int = MAX_SEARCH_CALLS
+    time_budget_seconds: float = TIME_BUDGET_SECONDS
     critic_pass_threshold: int = CRITIC_PASS_THRESHOLD
     default_deadline_days: int = DEFAULT_DEADLINE_DAYS
     http_timeout_seconds: float = HTTP_TIMEOUT_SECONDS
@@ -85,18 +98,20 @@ class Settings:
             or os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
             or MODEL_FALLBACK
         )
-        output_dir = Path(os.environ.get("OUTPUT_DIR", "outputs").strip() or "outputs")
         raw_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
-        origins = (
-            tuple(o.strip() for o in raw_origins.split(",") if o.strip())
+        origins_list = (
+            [o.strip() for o in raw_origins.split(",") if o.strip()]
             if raw_origins
-            else DEFAULT_ALLOWED_ORIGINS
+            else list(DEFAULT_ALLOWED_ORIGINS)
         )
+        vercel_url = os.environ.get("VERCEL_URL", "").strip()
+        if vercel_url:
+            origins_list.append(f"https://{vercel_url}")
         return cls(
             model_primary=primary,
             model_fallback=fallback,
-            allowed_origins=origins,
-            output_dir=output_dir,
+            allowed_origins=tuple(dict.fromkeys(origins_list)),
+            output_dir=_default_output_dir(),
         )
 
 

@@ -1,43 +1,43 @@
 # Placement Autopilot
 
-An autonomous AI job-application and interview-preparation agent built for **Hackathon Challenge 1: Autonomous Systems**.
+An autonomous AI job-application and interview-preparation agent built for **Hackathon Challenge 1: Autonomous Systems**, engineered for **stateless Vercel Python Serverless** deployment.
 
-Given a **job posting URL** and **candidate resume text**, Placement Autopilot autonomously reads the posting, researches company context, drafts four tailored artifacts, self-critiques and revises its output, supports live mid-run deadline re-planning, and streams every decision step over Server-Sent Events (SSE) to an accessible web UI.
+Given a **job posting URL** and **candidate resume text**, Placement Autopilot autonomously reads the posting, researches company context, drafts all four tailored artifacts in a single structured-JSON call, self-critiques and revises its output, supports stateless deadline re-planning, and streams every decision step over Server-Sent Events (SSE) to an accessible web UI.
 
 ## Hackathon Challenge Fit — Challenge 1 (Autonomous Systems)
 
-- **Goal-directed tool loop:** Uses Gemini function calling (`read_page`, `search_web`, `save_output`, `finish`) bounded to 12 steps (`search_web` capped at 3 calls per run).
-- **Self-evaluation & revision:** Runs a critic pass scoring deliverables `1–10` with concrete weaknesses; if `score < 7`, revises once and re-scores.
-- **Dynamic re-planning:** Accepts mid-run `"deadline changed to N days"` updates via `POST /update` and adapts the preparation schedule on the fly.
-- **Resilience:** Retries transient Gemini `429`/`500`/`503`/timeout errors up to 4 times with exponential backoff + jitter (`1s`, `2s`, `4s`), falls back once from `MODEL_PRIMARY` to `MODEL_FALLBACK`, and preserves partial drafts on failure.
-- **Human-in-the-loop approval:** Keeps generated cover emails marked `"Draft, not approved"` until explicitly approved via `POST /approve`.
+- **Fast goal-directed tool loop:** Uses Gemini function calling (`read_page`, `search_web`, `save_output`, `finish`) capped at **8 steps**, **2 web searches**, and **6,000 characters** per read page, plus a **35-second time budget** guard so runs finish cleanly under 45 seconds.
+- **Single-call structured drafting & self-evaluation:** Generates all 4 deliverables (`company_brief`, `tailored_resume_summary`, `cover_email_draft`, `prep_plan`) in one JSON schema call, runs a critic pass (`1–10`), and if `score < 7`, revises once and re-scores.
+- **Stateless re-planning & client-side approval:** Results live in the browser; `POST /update` accepts current deliverables + new `deadline_days` and streams updated SSE events without server memory. "Approve email" is handled cleanly on the client.
+- **Resilience:** Retries transient Gemini `429`/`500`/`503`/timeout errors up to 4 times with exponential backoff + jitter (`1s`, `2s`, `4s`), falls back once from `MODEL_PRIMARY` (`gemini-3.5-flash-lite`) to `MODEL_FALLBACK` (`gemini-3.6-flash`), and preserves partial results on failure.
 
 ## Architecture
 
 ```text
-Browser UI (app/static/index.html, styles.css, app.js)
-   │  POST /run (SSE) · POST /update · POST /approve · GET /health
+Browser UI (public/index.html, styles.css, app.js)
+   │  POST /run (SSE) · POST /update (SSE) · POST /approve · GET /health
    ▼
-FastAPI Server (app/main.py)
-   │  Security headers · Restricted CORS · Per-IP rate limit (5/min on /run)
+Vercel Serverless / FastAPI (api/index.py -> app/main.py)
+   │  Stateless · X-Accel-Buffering: no · Rate limit (5/min/IP) · Security headers
    ▼
 Autonomous Agent (app/agent.py)
-   ├─► Gemini Function-Calling Loop (max 12 steps, roles: user/model)
-   │     ├─ read_page(url)     (app/tools.py — SSRF-safe, 10s timeout, 512 KB cap)
+   ├─► Research Loop (max 8 steps, max 2 searches, 35s budget, user/model roles)
+   │     ├─ read_page(url)     (app/tools.py — SSRF-safe, 10s timeout, 6000 char cap)
    │     ├─ search_web(query)  (app/tools.py — Gemini Google Search grounding + JSON fallback)
-   │     ├─ save_output(name)  (app/tools.py — path-traversal-safe output writer)
-   │     └─ finish(...)
-   ├─► Critic (1-10) ─► Revise once if < 7 ─► Re-score
-   └─► Live SSE Event Stream (plan, tool_call, tool_result, retry, fallback, critic_score, replan)
+   │     └─ finish(research_notes)
+   ├─► Single Structured JSON Draft Call (Deliverables schema)
+   └─► Critic (1-10) ─► Revise once if < 7 ─► Re-score
 ```
 
-### Project Files
+### Project Structure
 
-- `app/config.py` — Model names (`MODEL_PRIMARY`, `MODEL_FALLBACK`), limits, and env-only `GEMINI_API_KEY` loading
+- `api/index.py` — Vercel Python serverless entrypoint exposing `app`
+- `vercel.json` — Routes `/run`, `/update`, `/approve`, `/health`, `/api/*` to `api/index.py` (`maxDuration: 60`)
+- `public/` — Static vanilla HTML/CSS/JS frontend served at `/` (`textContent`-only rendering, ARIA tabs & `role="log"`)
+- `app/config.py` — `MODEL_PRIMARY`, `MODEL_FALLBACK`, caps (`8` steps, `2` searches, `35s` budget, `6000` chars), env-only `GEMINI_API_KEY`
 - `app/tools.py` — Sandboxed `read_page`, `search_web`, and `save_output`
-- `app/agent.py` — Gemini function-calling loop, retry/fallback helper, critic/revision, mid-run re-planning
-- `app/main.py` — FastAPI app, SSE streaming, rate limiter, CORS, security headers, static mount at `/`
-- `app/static/` — Accessible vanilla HTML/CSS/JS frontend (zero frameworks, `textContent`-only rendering)
+- `app/agent.py` — Stateless agent loop, retry/fallback helper, single-call drafting, critic/revision
+- `app/main.py` — Stateless FastAPI app, unbuffered SSE streaming, rate limiter, CORS, security headers
 - `tests/` — Unit and API integration tests with mocked Gemini and network calls
 
 ## Setup
@@ -62,16 +62,10 @@ $env:GEMINI_API_KEY = "your-gemini-api-key"
 export GEMINI_API_KEY="your-gemini-api-key"
 ```
 
-Optional environment variables (see `.env.example`):
-- `MODEL_PRIMARY` (default: `gemini-3.6-flash`)
-- `MODEL_FALLBACK` (default: `gemini-3.5-flash-lite`)
-- `ALLOWED_ORIGINS` (comma-separated CORS origins)
-- `OUTPUT_DIR` (default: `outputs`)
-
-## Run Locally
+## Run Locally (Vercel Entrypoint)
 
 ```bash
-uvicorn app.main:app --host 127.0.0.1 --port 8000
+uvicorn api.index:app --host 127.0.0.1 --port 8000
 ```
 
 Open http://127.0.0.1:8000 in your browser (or http://127.0.0.1:8000/docs for Swagger UI).
@@ -84,22 +78,15 @@ pytest
 
 All tests mock Gemini and external network calls so the full suite runs offline in ~2 seconds.
 
-## Deploy (Docker / Cloud Run)
+## Deploy to Vercel
 
-Build and run the production container (non-root user on `PORT`, default `8080`):
+1. **Import repo:** In the [Vercel Dashboard](https://vercel.com/new), click **Add New → Project** and import `placement-autopilot` from GitHub (`main` branch).
+2. **Configure environment variable:** Under **Project Settings → Environment Variables**, add `GEMINI_API_KEY` with your Gemini API key (and optionally `MODEL_PRIMARY` / `MODEL_FALLBACK`).
+3. **Deploy:** Click **Deploy**. Vercel automatically serves `public/` at `/` and routes `/run`, `/update`, `/approve`, `/health`, and `/api/*` to `api/index.py` per `vercel.json`. *(Note: `maxDuration` is set to `60` for Hobby/Pro compatibility; on Vercel Pro with Fluid Compute you can raise `maxDuration` in `vercel.json` up to `300`.)*
+
+### Optional Docker Deploy
 
 ```bash
 docker build -t placement-autopilot .
 docker run -p 8080:8080 -e GEMINI_API_KEY="your-gemini-api-key" placement-autopilot
-```
-
-Deploy directly to Google Cloud Run:
-
-```bash
-gcloud run deploy placement-autopilot \
-  --source . \
-  --platform managed \
-  --allow-unauthenticated \
-  --set-env-vars MODEL_PRIMARY=gemini-3.6-flash,MODEL_FALLBACK=gemini-3.5-flash-lite \
-  --set-secrets GEMINI_API_KEY=GEMINI_API_KEY:latest
 ```

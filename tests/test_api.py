@@ -1,17 +1,15 @@
-"""Integration tests for FastAPI endpoints: /health, /run (SSE), /update, /approve."""
+"""Integration tests for stateless FastAPI endpoints and Vercel entrypoint."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
-import pytest
 from fastapi.testclient import TestClient
 
+from api.index import app as vercel_app
 from app.agent import PlacementAgent
 from app.config import Settings
 from app.main import create_app
@@ -44,28 +42,40 @@ def _build_fake_agent(tmp_path: Path) -> PlacementAgent:
             idx = self.calls
             self.calls += 1
             if idx == 0:
-                fc = SimpleNamespace(
-                    name="finish",
-                    args={
-                        "company_brief": "Acme brief",
-                        "tailored_resume_summary": "Tailored Python summary",
-                        "cover_email_draft": "Hello Acme team",
-                        "prep_plan": "Day 1-5 plan",
-                    },
-                )
+                fc = SimpleNamespace(name="finish", args={"research_notes": "Acme Python role."})
                 return SimpleNamespace(
-                    candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(function_call=fc)]))],
+                    candidates=[
+                        SimpleNamespace(
+                            content=SimpleNamespace(
+                                role="model",
+                                parts=[SimpleNamespace(function_call=fc)],
+                            )
+                        )
+                    ],
                     function_calls=[fc],
                     text="",
                 )
             if idx == 1:
+                text = json.dumps(
+                    {
+                        "company_brief": "Acme brief",
+                        "tailored_resume_summary": "Tailored Python summary",
+                        "cover_email_draft": "Hello Acme team",
+                        "prep_plan": "Day 1-5 plan",
+                    }
+                )
+                return SimpleNamespace(
+                    candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(text=text)]))],
+                    function_calls=[],
+                    text=text,
+                )
+            if idx == 2:
                 text = json.dumps({"score": 8, "weaknesses": []})
                 return SimpleNamespace(
                     candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(text=text)]))],
                     function_calls=[],
                     text=text,
                 )
-            # Re-plan response for POST /update
             text = json.dumps({"prep_plan": "Day 1: Focus\nDay 2: Practice\nDay 3: Final review"})
             return SimpleNamespace(
                 candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(text=text)]))],
@@ -75,6 +85,14 @@ def _build_fake_agent(tmp_path: Path) -> PlacementAgent:
 
     fake_client = SimpleNamespace(models=FakeModels())
     return PlacementAgent(settings=Settings(output_dir=tmp_path), client=fake_client)
+
+
+def test_vercel_entrypoint_exposes_fastapi_app() -> None:
+    assert vercel_app is not None
+    client = TestClient(vercel_app)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["stateless"] is True
 
 
 def test_frontend_static_files_served_at_root(tmp_path: Path) -> None:
@@ -103,8 +121,8 @@ def test_frontend_static_files_served_at_root(tmp_path: Path) -> None:
     assert "innerHTML" not in js_resp.text
 
 
-def test_health_endpoint_does_not_leak_api_key(
-    monkeypatch: pytest.MonkeyPatch,
+def test_health_endpoint_and_api_alias_do_not_leak_api_key(
+    monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
     secret = "AIzaSy-DO-NOT-LEAK-12345"
@@ -112,12 +130,14 @@ def test_health_endpoint_does_not_leak_api_key(
     app = create_app(agent=_build_fake_agent(tmp_path))
     client = TestClient(app)
 
-    resp = client.get("/health")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "ok"
-    assert body["model"] == "gemini-3.6-flash"
-    assert secret not in resp.text
+    for path in ("/health", "/api/health"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["model"] == "gemini-3.5-flash-lite"
+        assert body["stateless"] is True
+        assert secret not in resp.text
 
 
 def test_run_rejects_non_http_url_and_oversized_inputs(tmp_path: Path) -> None:
@@ -130,7 +150,6 @@ def test_run_rejects_non_http_url_and_oversized_inputs(tmp_path: Path) -> None:
     )
     assert resp.status_code == 422
 
-    # Resume > 8000 chars rejected cleanly without echoing full resume text
     long_resume = "Python engineer. " * 600
     assert len(long_resume) > 8000
     resp_long_resume = client.post(
@@ -140,7 +159,6 @@ def test_run_rejects_non_http_url_and_oversized_inputs(tmp_path: Path) -> None:
     assert resp_long_resume.status_code == 422
     assert long_resume[:100] not in resp_long_resume.text
 
-    # Job URL > 2000 chars rejected cleanly
     long_url = "https://acme.dev/jobs/" + ("a" * 2000)
     resp_long_url = client.post(
         "/run",
@@ -153,7 +171,6 @@ def test_security_headers_cors_and_rate_limit(tmp_path: Path) -> None:
     app = create_app(agent=_build_fake_agent(tmp_path))
     client = TestClient(app)
 
-    # Security headers and CORS check
     health_resp = client.get("/health", headers={"Origin": "https://evil.example"})
     assert health_resp.status_code == 200
     assert health_resp.headers["x-content-type-options"] == "nosniff"
@@ -164,7 +181,6 @@ def test_security_headers_cors_and_rate_limit(tmp_path: Path) -> None:
     allowed_resp = client.get("/health", headers={"Origin": "http://127.0.0.1:8000"})
     assert allowed_resp.headers.get("access-control-allow-origin") == "http://127.0.0.1:8000"
 
-    # Rate limit: 5 runs per minute per IP allowed, 6th returns 429
     payload = {
         "job_url": "https://acme.dev/jobs/1",
         "resume_text": "Python FastAPI engineer with 4 years experience.",
@@ -179,7 +195,7 @@ def test_security_headers_cors_and_rate_limit(tmp_path: Path) -> None:
     assert int(blocked.headers["retry-after"]) >= 1
 
 
-def test_run_sse_update_and_approve_flow(tmp_path: Path) -> None:
+def test_stateless_run_sse_update_sse_and_approve(tmp_path: Path) -> None:
     app = create_app(agent=_build_fake_agent(tmp_path))
     client = TestClient(app)
 
@@ -194,6 +210,8 @@ def test_run_sse_update_and_approve_flow(tmp_path: Path) -> None:
     ) as resp:
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/event-stream")
+        assert resp.headers["x-accel-buffering"] == "no"
+        assert "no-transform" in resp.headers["cache-control"]
         run_id = resp.headers["x-run-id"]
         raw_sse = resp.read().decode("utf-8")
 
@@ -203,14 +221,30 @@ def test_run_sse_update_and_approve_flow(tmp_path: Path) -> None:
     assert "draft_completed" in event_names
     assert "critic_score" in event_names
     assert event_names[-1] == "run_completed"
+    deliverables = frames[-1]["data"]["data"]["deliverables"]
 
-    # Trigger deadline update to 3 days
-    upd = client.post("/update", json={"run_id": run_id, "deadline_days": 3})
-    assert upd.status_code == 200
-    assert upd.json()["deadline_days"] == 3
-    assert "Day 3:" in upd.json()["prep_plan"]
+    # Stateless /update sends current deliverables and streams re-plan events via SSE
+    with client.stream(
+        "POST",
+        "/update",
+        json={
+            "run_id": run_id,
+            "job_url": "https://acme.dev/jobs/ai",
+            "deadline_days": 3,
+            "deliverables": deliverables,
+        },
+    ) as upd_resp:
+        assert upd_resp.status_code == 200
+        assert upd_resp.headers["content-type"].startswith("text/event-stream")
+        upd_sse = upd_resp.read().decode("utf-8")
 
-    # Approve the deliverables
+    upd_frames = _parse_sse_frames(upd_sse)
+    upd_events = [f["event"] for f in upd_frames]
+    assert "replan" in upd_events
+    assert upd_events[-1] == "run_completed"
+    assert "Day 3:" in upd_frames[-1]["data"]["data"]["deliverables"]["prep_plan"]
+
+    # Stateless /approve
     appr = client.post(
         "/approve",
         json={"run_id": run_id, "approved": True, "feedback": "Looks great!"},
@@ -218,114 +252,3 @@ def test_run_sse_update_and_approve_flow(tmp_path: Path) -> None:
     assert appr.status_code == 200
     assert appr.json()["status"] == "approved"
     assert appr.json()["approved"] is True
-    assert "Day 3:" in appr.json()["deliverables"]["prep_plan"]
-
-
-def test_approve_and_update_return_404_for_unknown_run(tmp_path: Path) -> None:
-    app = create_app(agent=_build_fake_agent(tmp_path))
-    client = TestClient(app)
-
-    assert client.post("/approve", json={"run_id": "missing", "approved": True}).status_code == 404
-    assert client.post("/update", json={"run_id": "missing", "deadline_days": 3}).status_code == 404
-
-
-def test_mid_run_update_and_approval_gate_over_sse(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    import threading
-
-    search_started = threading.Event()
-    allow_search_finish = threading.Event()
-
-    def slow_search(query: str, **kw: Any) -> dict[str, Any]:
-        search_started.set()
-        allow_search_finish.wait(timeout=5.0)
-        return {"query": query, "results": []}
-
-    monkeypatch.setattr("app.agent.search_web", slow_search)
-
-    class SlowModels:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
-            idx = self.calls
-            self.calls += 1
-            if idx == 0:
-                fc = SimpleNamespace(name="search_web", args={"query": "Acme"})
-                return SimpleNamespace(
-                    candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(function_call=fc)]))],
-                    function_calls=[fc],
-                    text="",
-                )
-            if idx == 1:
-                assert "4 days" in str(contents)
-                fc = SimpleNamespace(
-                    name="finish",
-                    args={
-                        "company_brief": "Acme brief",
-                        "tailored_resume_summary": "Summary",
-                        "cover_email_draft": "Email",
-                        "prep_plan": "Day 1-4 plan",
-                    },
-                )
-                return SimpleNamespace(
-                    candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(function_call=fc)]))],
-                    function_calls=[fc],
-                    text="",
-                )
-            text = json.dumps({"score": 9, "weaknesses": []})
-            return SimpleNamespace(
-                candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[SimpleNamespace(text=text)]))],
-                function_calls=[],
-                text=text,
-            )
-
-    agent = PlacementAgent(settings=Settings(output_dir=tmp_path), client=SimpleNamespace(models=SlowModels()))
-    app = create_app(agent=agent)
-    manager = app.state.run_manager
-
-    async def scenario() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            async def drive_mid_run_actions() -> None:
-                while not search_started.is_set():
-                    await asyncio.sleep(0.01)
-                run_id = next(iter(manager.runs))
-                upd = await client.post("/update", json={"run_id": run_id, "deadline_days": 4})
-                assert upd.status_code == 200
-                assert upd.json()["replan_mode"] == "mid_run"
-                allow_search_finish.set()
-
-                session = manager.runs[run_id]
-                while session.status != "awaiting_approval":
-                    await asyncio.sleep(0.01)
-                appr = await client.post(
-                    "/approve",
-                    json={"run_id": run_id, "approved": True, "feedback": "Ship it"},
-                )
-                assert appr.status_code == 200
-                assert appr.json()["status"] == "approved"
-
-            driver = asyncio.create_task(drive_mid_run_actions())
-            resp = await client.post(
-                "/run",
-                json={
-                    "job_url": "https://acme.dev/jobs/1",
-                    "resume_text": "Python backend engineer with FastAPI.",
-                    "deadline_days": 5,
-                    "require_approval": True,
-                },
-            )
-            await driver
-
-            assert resp.status_code == 200
-            frames = _parse_sse_frames(resp.text)
-            seen_events = [f["event"] for f in frames]
-            assert "replan" in seen_events
-            assert "awaiting_approval" in seen_events
-            assert "approved" in seen_events
-            assert seen_events[-1] == "run_completed"
-
-    asyncio.run(scenario())

@@ -55,6 +55,8 @@
 
   const state = {
     runId: null,
+    jobUrl: "",
+    deliverables: null,
     isRunning: false,
     emailApproved: false,
     hasEmailDraft: false,
@@ -86,13 +88,25 @@
     elements.runStatusText.textContent = label;
   }
 
-  function setRunning(active) {
+  function syncUpdateButton() {
+    const ready = Boolean(
+      !state.isRunning &&
+      state.deliverables &&
+      state.deliverables.company_brief &&
+      state.deliverables.tailored_resume_summary &&
+      state.deliverables.cover_email_draft &&
+      state.deliverables.prep_plan
+    );
+    elements.updateBtn.disabled = !ready;
+  }
+
+  function setRunning(active, label) {
     state.isRunning = active;
     elements.runBtn.disabled = active;
-    elements.updateBtn.disabled = !active;
+    syncUpdateButton();
     if (active) {
       elements.runBtn.setAttribute("aria-busy", "true");
-      elements.runBtn.textContent = "Running agent…";
+      elements.runBtn.textContent = label || "Running agent…";
       setRunStatus("running", "Running");
     } else {
       elements.runBtn.removeAttribute("aria-busy");
@@ -126,17 +140,28 @@
 
   function applyDeliverables(deliverables) {
     if (!deliverables || typeof deliverables !== "object") return;
-    setDeliverable(elements.contentBrief, deliverables.company_brief, EMPTY_RESULTS.brief);
-    setDeliverable(elements.contentResume, deliverables.tailored_resume_summary, EMPTY_RESULTS.resume);
-    setDeliverable(elements.contentEmail, deliverables.cover_email_draft, EMPTY_RESULTS.email);
-    setDeliverable(elements.contentPlan, deliverables.prep_plan, EMPTY_RESULTS.plan);
+    state.deliverables = {
+      company_brief: deliverables.company_brief || (state.deliverables && state.deliverables.company_brief) || "",
+      tailored_resume_summary:
+        deliverables.tailored_resume_summary ||
+        (state.deliverables && state.deliverables.tailored_resume_summary) ||
+        "",
+      cover_email_draft:
+        deliverables.cover_email_draft || (state.deliverables && state.deliverables.cover_email_draft) || "",
+      prep_plan: deliverables.prep_plan || (state.deliverables && state.deliverables.prep_plan) || "",
+    };
+    setDeliverable(elements.contentBrief, state.deliverables.company_brief, EMPTY_RESULTS.brief);
+    setDeliverable(elements.contentResume, state.deliverables.tailored_resume_summary, EMPTY_RESULTS.resume);
+    setDeliverable(elements.contentEmail, state.deliverables.cover_email_draft, EMPTY_RESULTS.email);
+    setDeliverable(elements.contentPlan, state.deliverables.prep_plan, EMPTY_RESULTS.plan);
 
-    if (typeof deliverables.cover_email_draft === "string" && deliverables.cover_email_draft.trim()) {
+    if (state.deliverables.cover_email_draft.trim()) {
       state.hasEmailDraft = true;
       if (!state.emailApproved) {
         elements.approveBtn.disabled = false;
       }
     }
+    syncUpdateButton();
   }
 
   function setCriticScoreBadge(data) {
@@ -158,6 +183,7 @@
 
   function resetRunOutput() {
     state.runId = null;
+    state.deliverables = null;
     state.hasEmailDraft = false;
     state.eventCount = 0;
     elements.traceList.textContent = "";
@@ -169,6 +195,7 @@
     setDeliverable(elements.contentEmail, "", EMPTY_RESULTS.email);
     setDeliverable(elements.contentPlan, "", EMPTY_RESULTS.plan);
     setEmailDraftStatus(false);
+    syncUpdateButton();
   }
 
   function formatTimestamp(isoString) {
@@ -206,7 +233,7 @@
           return "Saved " + (res.name || "output");
         }
         if (data.tool === "finish") {
-          return "Submitted initial deliverables";
+          return "Research complete; drafting deliverables";
         }
         return JSON.stringify(res);
       }
@@ -307,8 +334,12 @@
       }
     } else if (eventType === "critic_score") {
       setCriticScoreBadge(data);
-    } else if (eventType === "replan" && typeof data.prep_plan === "string") {
-      setDeliverable(elements.contentPlan, data.prep_plan, EMPTY_RESULTS.plan);
+    } else if (eventType === "replan") {
+      if (data.deliverables) {
+        applyDeliverables(data.deliverables);
+      } else if (typeof data.prep_plan === "string") {
+        applyDeliverables({ prep_plan: data.prep_plan });
+      }
     } else if (eventType === "approved") {
       setEmailDraftStatus(true);
     } else if (eventType === "error") {
@@ -356,6 +387,47 @@
     return "Request failed with status " + response.status;
   }
 
+  async function readSseResponse(response) {
+    if (!response.ok) {
+      throw new Error(await extractErrorDetail(response));
+    }
+    const headerRunId = response.headers.get("X-Run-ID");
+    if (headerRunId) {
+      state.runId = headerRunId;
+    }
+    if (!response.body) {
+      throw new Error("Streaming response body is unavailable.");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || "";
+
+      for (const block of parts) {
+        if (!block.trim()) continue;
+        const parsed = parseSseBlock(block);
+        if (parsed) {
+          handleStreamEvent(parsed.eventName, parsed.payload);
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      const parsed = parseSseBlock(buffer);
+      if (parsed) {
+        handleStreamEvent(parsed.eventName, parsed.payload);
+      }
+    }
+  }
+
   async function handleRunSubmit(event) {
     event.preventDefault();
     clearError();
@@ -381,7 +453,8 @@
     }
 
     resetRunOutput();
-    setRunning(true);
+    state.jobUrl = jobUrl;
+    setRunning(true, "Running agent…");
 
     try {
       const response = await fetch("/run", {
@@ -393,47 +466,7 @@
           deadline_days: deadlineDays,
         }),
       });
-
-      if (!response.ok) {
-        throw new Error(await extractErrorDetail(response));
-      }
-
-      const headerRunId = response.headers.get("X-Run-ID");
-      if (headerRunId) {
-        state.runId = headerRunId;
-      }
-
-      if (!response.body) {
-        throw new Error("Streaming response body is unavailable.");
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const parts = buffer.split(/\r?\n\r?\n/);
-        buffer = parts.pop() || "";
-
-        for (const block of parts) {
-          if (!block.trim()) continue;
-          const parsed = parseSseBlock(block);
-          if (parsed) {
-            handleStreamEvent(parsed.eventName, parsed.payload);
-          }
-        }
-      }
-
-      if (buffer.trim()) {
-        const parsed = parseSseBlock(buffer);
-        if (parsed) {
-          handleStreamEvent(parsed.eventName, parsed.payload);
-        }
-      }
+      await readSseResponse(response);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to run agent.");
       setRunStatus("error", "Error");
@@ -444,7 +477,7 @@
 
   async function handleUpdateDeadline() {
     clearError();
-    if (!state.isRunning || !state.runId) {
+    if (state.isRunning || !state.deliverables || !state.jobUrl) {
       return;
     }
 
@@ -455,50 +488,37 @@
       return;
     }
 
-    elements.updateBtn.disabled = true;
+    setRunning(true, "Updating plan…");
     try {
       const response = await fetch("/update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ run_id: state.runId, deadline_days: days }),
+        body: JSON.stringify({
+          run_id: state.runId,
+          job_url: state.jobUrl,
+          deadline_days: days,
+          deliverables: state.deliverables,
+        }),
       });
-      if (!response.ok) {
-        throw new Error(await extractErrorDetail(response));
-      }
-      const data = await response.json();
-      if (typeof data.prep_plan === "string") {
-        setDeliverable(elements.contentPlan, data.prep_plan, EMPTY_RESULTS.plan);
-      }
+      await readSseResponse(response);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to update deadline.");
+      setRunStatus("error", "Error");
     } finally {
-      elements.updateBtn.disabled = !state.isRunning;
+      setRunning(false);
     }
   }
 
-  async function handleApproveEmail() {
+  function handleApproveEmail() {
     clearError();
-    if (!state.runId || !state.hasEmailDraft || state.emailApproved) {
+    if (!state.hasEmailDraft || state.emailApproved) {
       return;
     }
-
-    elements.approveBtn.disabled = true;
-    elements.approveBtn.textContent = "Approving…";
-
-    try {
-      const response = await fetch("/approve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ run_id: state.runId, approved: true }),
-      });
-      if (!response.ok) {
-        throw new Error(await extractErrorDetail(response));
-      }
-      setEmailDraftStatus(true);
-    } catch (err) {
-      showError(err instanceof Error ? err.message : "Failed to approve email.");
-      setEmailDraftStatus(false);
-    }
+    setEmailDraftStatus(true);
+    appendTraceEvent("approved", {
+      timestamp: new Date().toISOString(),
+      data: { approved: true },
+    });
   }
 
   function activateTab(nextTab, moveFocus) {

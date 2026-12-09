@@ -1,4 +1,4 @@
-"""Autonomous Placement Autopilot agent powered by Gemini function calling."""
+"""Stateless autonomous Placement Autopilot agent powered by Gemini function calling."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -20,9 +21,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.config import (
-    CRITIC_PASS_THRESHOLD,
     DEFAULT_DEADLINE_DAYS,
-    MAX_AGENT_STEPS,
     RETRY_BASE_DELAYS,
     RETRY_MAX_ATTEMPTS,
     RETRYABLE_STATUS_CODES,
@@ -32,6 +31,13 @@ from app.config import (
 from app.tools import read_page, save_output, search_web
 
 logger = logging.getLogger("placement_autopilot.agent")
+
+_OUTPUT_FIELD_MAP = {
+    "company_brief.md": "company_brief",
+    "tailored_resume_summary.md": "tailored_resume_summary",
+    "cover_email_draft.md": "cover_email_draft",
+    "prep_plan.md": "prep_plan",
+}
 
 
 class Deliverables(BaseModel):
@@ -68,51 +74,38 @@ class AgentEvent(BaseModel):
 
 
 class RunSession:
-    """Mutable state and event stream for a single autonomous agent run."""
+    """Ephemeral per-request state and SSE queue for a single stateless run."""
 
     def __init__(
         self,
         *,
-        run_id: str,
         job_url: str,
-        resume_text: str,
+        resume_text: str = "",
         deadline_days: int = DEFAULT_DEADLINE_DAYS,
-        require_approval: bool = False,
+        run_id: str | None = None,
     ) -> None:
-        self.run_id = run_id
+        self.run_id = run_id or uuid.uuid4().hex
         self.job_url = job_url
         self.resume_text = resume_text
         self.deadline_days = deadline_days
-        self.require_approval = require_approval
         self.status: str = "pending"
         self.events: list[AgentEvent] = []
         self.deliverables: Deliverables | None = None
         self.critic: CriticResult | None = None
         self.revised: bool = False
-        self.approval_feedback: str = ""
         self.error: str | None = None
         self.active_model: str | None = None
         self.partial_outputs: dict[str, str] = {}
+        self.queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
 
-        self._pending_deadline_days: int | None = None
-        self._subscribers: list[asyncio.Queue[AgentEvent | None]] = []
-        self._approval_event = asyncio.Event()
-        self._lock = asyncio.Lock()
-
-    def subscribe(self) -> asyncio.Queue[AgentEvent | None]:
-        """Register a subscriber queue, pre-populated with existing events."""
-        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
-        for event in self.events:
-            queue.put_nowait(event)
-        if self.status in {"completed", "approved", "rejected", "failed"} and not self.require_approval:
-            queue.put_nowait(None)
-        elif self.status in {"approved", "rejected", "failed"}:
-            queue.put_nowait(None)
-        self._subscribers.append(queue)
-        return queue
-
-    def emit(self, event_type: str, *, step: int = 0, data: dict[str, Any] | None = None) -> AgentEvent:
-        """Record an event and push it to all live SSE subscribers."""
+    def emit(
+        self,
+        event_type: str,
+        *,
+        step: int = 0,
+        data: dict[str, Any] | None = None,
+    ) -> AgentEvent:
+        """Record an event and push it immediately to the SSE queue."""
         event = AgentEvent(
             event_id=len(self.events) + 1,
             run_id=self.run_id,
@@ -122,24 +115,12 @@ class RunSession:
             data=data or {},
         )
         self.events.append(event)
-        for queue in self._subscribers:
-            queue.put_nowait(event)
+        self.queue.put_nowait(event)
         return event
 
-    def close_streams(self) -> None:
-        """Signal end-of-stream to all SSE subscribers."""
-        for queue in self._subscribers:
-            queue.put_nowait(None)
-
-    def request_deadline_update(self, new_days: int) -> None:
-        """Queue a mid-run deadline update to be consumed at the next safe boundary."""
-        self._pending_deadline_days = new_days
-
-    def consume_pending_deadline(self) -> int | None:
-        """Return and clear any queued deadline update."""
-        pending = self._pending_deadline_days
-        self._pending_deadline_days = None
-        return pending
+    def close_stream(self) -> None:
+        """Push end-of-stream sentinel onto the SSE queue."""
+        self.queue.put_nowait(None)
 
     def get_partial_deliverables(self) -> dict[str, str] | None:
         """Return any complete or partial deliverables collected before failure."""
@@ -149,17 +130,6 @@ class RunSession:
             return dict(self.partial_outputs)
         return None
 
-    def set_approval(self, *, approved: bool, feedback: str = "") -> None:
-        """Record user approval/rejection and unblock waiting runs."""
-        self.approval_feedback = feedback
-        self.status = "approved" if approved else "rejected"
-        self.emit(
-            "approved" if approved else "rejected",
-            step=len(self.events),
-            data={"approved": approved, "feedback": feedback},
-        )
-        self._approval_event.set()
-
 
 def build_tool_declarations() -> types.Tool:
     """Build Gemini FunctionDeclarations for research, output persistence, and finish."""
@@ -168,7 +138,7 @@ def build_tool_declarations() -> types.Tool:
             name="search_web",
             description=(
                 "Search the public web for company information, product news, engineering blog, "
-                "tech stack, or interview details."
+                "or tech stack details."
             ),
             parameters={
                 "type": "object",
@@ -185,7 +155,7 @@ def build_tool_declarations() -> types.Tool:
             name="read_page",
             description=(
                 "Fetch and extract readable text from a public http(s) URL such as the job posting "
-                "or a search result page."
+                "or a company page."
             ),
             parameters={
                 "type": "object",
@@ -200,16 +170,13 @@ def build_tool_declarations() -> types.Tool:
         ),
         types.FunctionDeclaration(
             name="save_output",
-            description=(
-                "Save a drafted deliverable artifact (e.g. company_brief.md, resume_summary.md, "
-                "cover_email.md, prep_plan.md) to disk."
-            ),
+            description="Optionally save a research note or intermediate draft to disk.",
             parameters={
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Safe filename like 'company_brief.md'.",
+                        "description": "Safe filename like 'notes.md'.",
                     },
                     "text": {
                         "type": "string",
@@ -222,35 +189,18 @@ def build_tool_declarations() -> types.Tool:
         types.FunctionDeclaration(
             name="finish",
             description=(
-                "Call this when all research is done and all four deliverables are complete. "
-                "Ends the autonomous tool loop."
+                "Call this as soon as you have read the job posting and gathered enough context "
+                "to draft the deliverables. Ends the research loop."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "company_brief": {
+                    "research_notes": {
                         "type": "string",
-                        "description": "Concise, factual brief on the company, role, and stack.",
-                    },
-                    "tailored_resume_summary": {
-                        "type": "string",
-                        "description": "Tailored resume summary aligned to the job without inventing experience.",
-                    },
-                    "cover_email_draft": {
-                        "type": "string",
-                        "description": "Personalized cover email draft referencing company and candidate fit.",
-                    },
-                    "prep_plan": {
-                        "type": "string",
-                        "description": "Structured day-by-day preparation plan matching the current deadline days.",
-                    },
+                        "description": "Concise summary of key findings from the job posting and search.",
+                    }
                 },
-                "required": [
-                    "company_brief",
-                    "tailored_resume_summary",
-                    "cover_email_draft",
-                    "prep_plan",
-                ],
+                "required": ["research_notes"],
             },
         ),
     ]
@@ -310,14 +260,6 @@ def _summarize_tool_result(tool_name: str, result: dict[str, Any]) -> dict[str, 
     return result
 
 
-_OUTPUT_FIELD_MAP = {
-    "company_brief.md": "company_brief",
-    "tailored_resume_summary.md": "tailored_resume_summary",
-    "cover_email_draft.md": "cover_email_draft",
-    "prep_plan.md": "prep_plan",
-}
-
-
 def _extract_status_code(exc: BaseException) -> int | None:
     """Extract an HTTP status code from Gemini or HTTP exceptions if present."""
     code = getattr(exc, "code", None)
@@ -358,7 +300,7 @@ def _describe_error_reason(exc: BaseException) -> str:
 
 
 class PlacementAgent:
-    """Autonomous multi-step job application agent using Gemini function calling."""
+    """Stateless autonomous job application agent optimized for serverless SSE."""
 
     def __init__(
         self,
@@ -367,11 +309,13 @@ class PlacementAgent:
         client: Any | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         jitter_fn: Callable[[float], float] | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self._client = client
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._jitter_fn = jitter_fn or (lambda base: base * random.uniform(0.8, 1.2))
+        self._clock_fn = clock_fn or time.monotonic
         self._tool = build_tool_declarations()
 
     def _get_client(self) -> Any:
@@ -381,7 +325,7 @@ class PlacementAgent:
             self._client = genai.Client(
                 api_key=api_key,
                 http_options=types.HttpOptions(
-                    timeout=25_000,
+                    timeout=20_000,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
             )
@@ -476,26 +420,19 @@ class PlacementAgent:
             config=config,
         )
 
-    def _system_instruction(self, deadline_days: int) -> str:
-        """Construct the autonomous agent's system instruction."""
+    def _research_system_instruction(self, deadline_days: int) -> str:
+        """Construct the concise research-loop system instruction."""
         return (
-            "You are Placement Autopilot, an autonomous career and interview preparation agent.\n"
-            "Goal: given a job posting URL and the candidate's resume text, research the role and "
-            "company using the provided tools, save key outputs, and call finish() with:\n"
-            "1. company_brief\n"
-            "2. tailored_resume_summary (strictly grounded in the candidate's actual resume; never invent facts)\n"
-            "3. cover_email_draft\n"
-            f"4. prep_plan (structured day-by-day plan covering exactly {deadline_days} days)\n\n"
+            "You are Placement Autopilot, a fast autonomous job research agent.\n"
+            "Goal: read the job posting URL, gather any key company context, and call finish(research_notes) quickly.\n"
             "Rules:\n"
             "- First read the job posting URL with read_page(url).\n"
-            "- If a tool returns an error (e.g., HTTP 403/404/502 or timeout), adapt by trying search_web or another public URL.\n"
-            f"- Cap search_web to at most {self.settings.max_search_calls} calls per run.\n"
-            "- If search_web returns 0 results, rephrase the query once with simpler terms; "
-            "if it still returns 0 results, stop searching and proceed using the job page text.\n"
-            "- Optionally save drafts using save_output(name, text).\n"
-            "- Complete efficiently within at most "
-            f"{self.settings.max_steps} steps by calling finish(...).\n"
-            "- If a mid-run deadline update arrives, immediately adapt prep_plan to the new day count."
+            "- If a tool fails (e.g. HTTP 403/404/502 or timeout), adapt using search_web or finish with available details.\n"
+            f"- Cap search_web to at most {self.settings.max_search_calls} calls total.\n"
+            "- If search_web returns 0 results, rephrase once with simpler terms; if still 0, stop searching and call finish().\n"
+            "- Do NOT draft full deliverables inside tool calls; as soon as research is done (within "
+            f"{self.settings.max_steps} steps), call finish(research_notes) so deliverables can be generated in one step.\n"
+            f"- Target prep plan duration: {deadline_days} days."
         )
 
     def _execute_tool(
@@ -540,57 +477,68 @@ class PlacementAgent:
     ) -> Any:
         """Invoke Gemini with manual function calling enabled."""
         config = types.GenerateContentConfig(
-            system_instruction=self._system_instruction(deadline_days),
+            system_instruction=self._research_system_instruction(deadline_days),
             tools=[self._tool],
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            temperature=0.3,
+            temperature=0.2,
         )
         return await self._call_with_retry(contents, config, session=session, step=step)
 
     async def _generate_json(
         self,
-        prompt: str,
+        prompt: Any,
         *,
         temperature: float = 0.2,
+        response_schema: Any | None = None,
         session: RunSession | None = None,
         step: int = 0,
     ) -> dict[str, Any]:
         """Run a single Gemini call expecting a JSON response."""
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=temperature,
-        )
+        config_kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "temperature": temperature,
+        }
+        if response_schema is not None:
+            config_kwargs["response_schema"] = response_schema
+        config = types.GenerateContentConfig(**config_kwargs)
         response = await self._call_with_retry(prompt, config, session=session, step=step)
         raw_text = _extract_text_from_response(response)
         return _parse_json_payload(raw_text)
 
-    async def _synthesize_at_limit(
+    async def _draft_deliverables(
         self,
-        contents: list[Any],
-        deadline_days: int,
         *,
+        job_url: str,
+        resume_text: str,
+        deadline_days: int,
+        research_notes: str,
+        gathered_context: list[str],
         session: RunSession | None = None,
         step: int = 0,
     ) -> Deliverables:
-        """Synthesize structured deliverables if max steps are reached before finish()."""
-        prompt_text = (
-            f"Maximum research steps reached. Based strictly on the gathered context above, "
-            f"return a JSON object with keys: company_brief, tailored_resume_summary, "
-            f"cover_email_draft, prep_plan (covering {deadline_days} days)."
+        """Generate all four deliverables in a single structured-JSON model call."""
+        context_block = "\n\n".join(gathered_context)[:10_000]
+        prompt = (
+            "Generate the complete job application package in a single JSON object.\n"
+            f"Job Posting URL: {job_url}\n"
+            f"Prep Plan Duration: {deadline_days} days (Day 1 through Day {deadline_days})\n\n"
+            f"Candidate Resume (use strictly factual skills/experience; never invent facts):\n"
+            f"{resume_text}\n\n"
+            f"Research Notes:\n{research_notes[:3000]}\n\n"
+            f"Gathered Page/Search Context:\n{context_block}\n\n"
+            "Return JSON with exact keys:\n"
+            "- company_brief: concise markdown brief on company, role, and stack\n"
+            "- tailored_resume_summary: tailored markdown summary grounded in candidate resume\n"
+            "- cover_email_draft: personalized outreach email draft\n"
+            f"- prep_plan: actionable markdown prep schedule covering Day 1 through Day {deadline_days}"
         )
-        synthesis_contents = list(contents) + [
-            types.Content(role="user", parts=[types.Part.from_text(text=prompt_text)])
-        ]
-        response = await self._call_with_retry(
-            synthesis_contents,
-            types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
+        data = await self._generate_json(
+            prompt,
+            temperature=0.3,
+            response_schema=Deliverables,
             session=session,
             step=step,
         )
-        data = _parse_json_payload(_extract_text_from_response(response))
         return Deliverables(**data)
 
     async def _evaluate_with_critic(
@@ -605,15 +553,14 @@ class PlacementAgent:
     ) -> CriticResult:
         """Score the drafted deliverables 1-10 and list specific weaknesses."""
         prompt = (
-            "You are a strict hiring manager and career coach evaluating a job application package.\n"
+            "You are a strict hiring manager evaluating a job application package.\n"
             f"Job URL: {job_url}\n"
             f"Target prep plan duration: {deadline_days} days\n\n"
             f"Candidate Resume:\n{resume_text[:4000]}\n\n"
             f"Drafted Deliverables:\n{deliverables.model_dump_json(indent=2)}\n\n"
             "Score the overall package from 1 to 10 (integer) and list concrete weaknesses.\n"
-            "Check especially: factual alignment with the resume (no fabricated claims), "
-            "specificity of the company brief and cover email, and whether the prep plan matches "
-            f"exactly {deadline_days} days.\n"
+            "Check factual alignment with the resume, specificity, and exact "
+            f"{deadline_days}-day prep plan.\n"
             'Return JSON: {"score": <int 1-10>, "weaknesses": [<string>, ...]}'
         )
         payload = await self._generate_json(prompt, temperature=0.1, session=session, step=step)
@@ -643,12 +590,18 @@ class PlacementAgent:
             f"Target prep plan duration: {deadline_days} days\n"
             f"Candidate Resume:\n{resume_text[:4000]}\n\n"
             f"Critic Score: {critic.score}/10\n"
-            f"Critic Weaknesses:\n" + "\n".join(f"- {w}" for w in critic.weaknesses) + "\n\n"
+            "Critic Weaknesses:\n" + "\n".join(f"- {w}" for w in critic.weaknesses) + "\n\n"
             f"Current Deliverables:\n{deliverables.model_dump_json(indent=2)}\n\n"
             "Return JSON with exact keys: company_brief, tailored_resume_summary, "
             "cover_email_draft, prep_plan."
         )
-        payload = await self._generate_json(prompt, temperature=0.3, session=session, step=step)
+        payload = await self._generate_json(
+            prompt,
+            temperature=0.3,
+            response_schema=Deliverables,
+            session=session,
+            step=step,
+        )
         return Deliverables(**payload)
 
     async def _replan_prep_plan(
@@ -676,81 +629,83 @@ class PlacementAgent:
             raise ValueError("Model returned an empty prep_plan during re-plan.")
         return updated
 
-    def _persist_deliverables(self, deliverables: Deliverables, run_output_dir: Path) -> None:
-        """Persist final deliverables to the run's output directory."""
-        files = {
-            "company_brief.md": deliverables.company_brief,
-            "tailored_resume_summary.md": deliverables.tailored_resume_summary,
-            "cover_email_draft.md": deliverables.cover_email_draft,
-            "prep_plan.md": deliverables.prep_plan,
-        }
-        for filename, content in files.items():
-            save_output(filename, content, output_dir=run_output_dir)
-
-    async def update_deadline(self, session: RunSession, new_days: int) -> dict[str, Any]:
-        """Apply a deadline change either mid-run or post-draft."""
-        async with session._lock:
-            if session.status in {"pending", "running"} and session.deliverables is None:
-                session.deadline_days = new_days
-                session.request_deadline_update(new_days)
-                session.emit(
-                    "replan",
-                    step=len(session.events),
-                    data={
-                        "phase": "queued_mid_run",
-                        "new_deadline_days": new_days,
-                        "message": f"Deadline updated to {new_days} days; agent will re-plan on next step.",
-                    },
+    async def replan_stream(
+        self,
+        session: RunSession,
+        current_deliverables: Deliverables,
+    ) -> Deliverables:
+        """Statelessly re-plan the prep_plan for a new deadline and emit SSE events."""
+        session.status = "running"
+        session.deliverables = current_deliverables
+        session.emit(
+            "plan",
+            step=0,
+            data={
+                "message": (
+                    f"Re-planning preparation schedule to {session.deadline_days} days "
+                    f"using {self.settings.model_primary}."
                 )
-                return {
-                    "run_id": session.run_id,
-                    "deadline_days": new_days,
-                    "status": session.status,
-                    "replan_mode": "mid_run",
-                }
-
-            if session.deliverables is None:
-                raise RuntimeError("Cannot re-plan a failed run with no deliverables.")
-
-            session.deadline_days = new_days
+            },
+        )
+        try:
             updated_plan = await self._replan_prep_plan(
-                session.deliverables,
-                new_deadline_days=new_days,
+                current_deliverables,
+                new_deadline_days=session.deadline_days,
                 job_url=session.job_url,
                 session=session,
-                step=len(session.events),
+                step=1,
             )
-            session.deliverables = session.deliverables.model_copy(update={"prep_plan": updated_plan})
-            run_output_dir = self.settings.output_dir / session.run_id
-            save_output("prep_plan.md", updated_plan, output_dir=run_output_dir)
+            updated = current_deliverables.model_copy(update={"prep_plan": updated_plan})
+            session.deliverables = updated
+            session.status = "completed"
             session.emit(
                 "replan",
-                step=len(session.events),
+                step=1,
                 data={
-                    "phase": "post_draft",
-                    "new_deadline_days": new_days,
+                    "phase": "stateless",
+                    "new_deadline_days": session.deadline_days,
                     "prep_plan": updated_plan,
+                    "deliverables": updated.model_dump(),
                 },
             )
-            return {
-                "run_id": session.run_id,
-                "deadline_days": new_days,
-                "status": session.status,
-                "replan_mode": "post_draft",
-                "prep_plan": updated_plan,
-            }
+            session.emit(
+                "run_completed",
+                step=len(session.events),
+                data={
+                    "status": session.status,
+                    "deliverables": updated.model_dump(),
+                },
+            )
+            return updated
+        except Exception as exc:  # noqa: BLE001
+            session.status = "failed"
+            session.error = str(exc)
+            logger.exception("Stateless replan %s failed", session.run_id)
+            session.emit(
+                "error",
+                step=len(session.events),
+                data={"error": str(exc), "partial_deliverables": current_deliverables.model_dump()},
+            )
+            raise
+        finally:
+            session.close_stream()
 
     async def run(self, session: RunSession) -> Deliverables:
-        """Execute the full autonomous loop, critic evaluation, and optional revision."""
+        """Execute research, single-call structured drafting, critic/revision, and 35s cutoff."""
+        started_at = self._clock_fn()
         session.status = "running"
         run_output_dir = self.settings.output_dir / session.run_id
+
+        def _budget_exceeded() -> bool:
+            return (self._clock_fn() - started_at) >= self.settings.time_budget_seconds
+
         session.emit(
             "run_started",
             step=0,
             data={
                 "job_url": session.job_url,
                 "deadline_days": session.deadline_days,
-                "model": self.settings.gemini_model,
+                "model": self.settings.model_primary,
             },
         )
         session.emit(
@@ -759,10 +714,9 @@ class PlacementAgent:
             data={
                 "message": (
                     f"1. Read job posting ({session.job_url}); "
-                    "2. Research company context; "
-                    "3. Draft brief, resume summary, cover email, and "
-                    f"{session.deadline_days}-day prep plan; "
-                    "4. Critique and revise if score < 7."
+                    f"2. Run up to {self.settings.max_search_calls} web searches; "
+                    "3. Draft all 4 deliverables in one structured JSON call; "
+                    "4. Critique and revise once if score < 7."
                 )
             },
         )
@@ -771,44 +725,36 @@ class PlacementAgent:
             f"Job Posting URL: {session.job_url}\n"
             f"Prep Plan Deadline: {session.deadline_days} days\n\n"
             f"Candidate Resume:\n{session.resume_text}\n\n"
-            "Begin researching and preparing the application package."
+            "Start by calling read_page on the job posting URL, then optionally search_web, "
+            "and call finish(research_notes) as soon as you have enough context."
         )
         contents: list[Any] = [
             types.Content(role="user", parts=[types.Part.from_text(text=initial_prompt)])
         ]
 
-        deliverables: Deliverables | None = None
+        gathered_context: list[str] = []
+        research_notes = ""
         search_calls = 0
         empty_search_calls = 0
         search_disabled = False
+        time_budget_hit = False
 
         try:
             for step in range(1, self.settings.max_steps + 1):
-                pending_days = session.consume_pending_deadline()
-                if pending_days is not None:
-                    session.deadline_days = pending_days
+                if _budget_exceeded():
+                    time_budget_hit = True
                     session.emit(
-                        "replan",
+                        "plan",
                         step=step,
                         data={
-                            "phase": "mid_run",
-                            "new_deadline_days": pending_days,
-                            "message": f"Injected deadline update ({pending_days} days) into agent loop.",
+                            "time_budget_reached": True,
+                            "message": (
+                                f"Time budget ({int(self.settings.time_budget_seconds)}s) reached; "
+                                "stopping research and generating best draft."
+                            ),
                         },
                     )
-                    contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[
-                                types.Part.from_text(
-                                    text=(
-                                        f"DEADLINE UPDATE: The deadline changed to {pending_days} days. "
-                                        f"Re-plan the prep_plan so it covers exactly {pending_days} days."
-                                    )
-                                )
-                            ],
-                        )
-                    )
+                    break
 
                 response = await self._generate_step(
                     contents,
@@ -831,7 +777,7 @@ class PlacementAgent:
                             role="user",
                             parts=[
                                 types.Part.from_text(
-                                    text="Use a tool or call finish(...) with all 4 deliverables when ready."
+                                    text="Call a tool or call finish(research_notes) when ready."
                                 )
                             ],
                         )
@@ -850,12 +796,7 @@ class PlacementAgent:
                     )
 
                     if fc_name == "finish":
-                        deliverables = Deliverables(
-                            company_brief=str(fc_args.get("company_brief", "")),
-                            tailored_resume_summary=str(fc_args.get("tailored_resume_summary", "")),
-                            cover_email_draft=str(fc_args.get("cover_email_draft", "")),
-                            prep_plan=str(fc_args.get("prep_plan", "")),
-                        )
+                        research_notes = str(fc_args.get("research_notes", "")).strip()
                         session.emit(
                             "tool_result",
                             step=step,
@@ -866,13 +807,13 @@ class PlacementAgent:
 
                     if fc_name == "search_web":
                         if search_disabled or search_calls >= self.settings.max_search_calls:
-                            result = {
+                            result: dict[str, Any] = {
                                 "query": str(fc_args.get("query", "")),
                                 "results": [],
                                 "search_blocked": True,
                                 "note": (
-                                    "Search cap reached or rephrased search already returned 0 results. "
-                                    "Proceed using the job page text and context already gathered, then call finish()."
+                                    "Search limit reached or rephrased search returned 0 results. "
+                                    "Call finish(research_notes) using the job page text already gathered."
                                 ),
                             }
                         else:
@@ -890,16 +831,20 @@ class PlacementAgent:
                                     if empty_search_calls == 1:
                                         result["note"] = (
                                             "Search returned 0 results. Rephrase the query once with simpler, "
-                                            "broader terms, or continue using the job page text."
+                                            "broader terms, or call finish(research_notes) using the job page text."
                                         )
                                     else:
                                         search_disabled = True
                                         result["note"] = (
                                             "Rephrased search also returned 0 results. Do not search again; "
-                                            "continue drafting with the job page text you already have and call finish()."
+                                            "call finish(research_notes) with the job page text already gathered."
                                         )
                                 else:
                                     empty_search_calls = 0
+                                    gathered_context.append(
+                                        f"Search ({fc_args.get('query', '')}): "
+                                        + json.dumps(items)[:2500]
+                                    )
                     else:
                         result = await asyncio.to_thread(
                             self._execute_tool,
@@ -907,11 +852,17 @@ class PlacementAgent:
                             fc_args,
                             run_output_dir=run_output_dir,
                         )
-                        if fc_name == "save_output" and result.get("saved"):
+                        if fc_name == "read_page" and "content" in result:
+                            gathered_context.append(
+                                f"Page {result.get('url', '')} ({result.get('title', '')}):\n"
+                                f"{result.get('content', '')}"
+                            )
+                        elif fc_name == "save_output" and result.get("saved"):
                             saved_name = str(result.get("name", ""))
                             field_name = _OUTPUT_FIELD_MAP.get(saved_name)
                             if field_name:
                                 session.partial_outputs[field_name] = str(fc_args.get("text", ""))
+
                     session.emit(
                         "tool_result",
                         step=step,
@@ -930,64 +881,41 @@ class PlacementAgent:
                 if tool_response_parts:
                     contents.append(types.Content(role="user", parts=tool_response_parts))
 
-            forced = False
-            if deliverables is None:
-                forced = True
-                deliverables = await self._synthesize_at_limit(
-                    contents,
-                    session.deadline_days,
-                    session=session,
-                    step=self.settings.max_steps,
-                )
-
+            draft_step = len(session.events)
+            deliverables = await self._draft_deliverables(
+                job_url=session.job_url,
+                resume_text=session.resume_text,
+                deadline_days=session.deadline_days,
+                research_notes=research_notes,
+                gathered_context=gathered_context,
+                session=session,
+                step=draft_step,
+            )
             session.deliverables = deliverables
             session.emit(
                 "draft_completed",
-                step=self.settings.max_steps if forced else len(session.events),
+                step=draft_step,
                 data={
-                    "forced_at_max_steps": forced,
+                    "forced_at_max_steps": not bool(research_notes) and not time_budget_hit,
+                    "time_budget_reached": time_budget_hit,
                     "deliverables": deliverables.model_dump(),
                 },
             )
 
-            # Critic evaluation + at most one revision if score < threshold.
-            critic = await self._evaluate_with_critic(
-                deliverables,
-                job_url=session.job_url,
-                resume_text=session.resume_text,
-                deadline_days=session.deadline_days,
-                session=session,
-                step=len(session.events),
-            )
-            session.critic = critic
-            session.emit(
-                "critic_score",
-                step=len(session.events),
-                data=critic.model_dump(),
-            )
-
-            if critic.score < self.settings.critic_pass_threshold:
-                revised = await self._revise_deliverables(
-                    deliverables,
-                    critic,
-                    resume_text=session.resume_text,
-                    deadline_days=session.deadline_days,
-                    session=session,
-                    step=len(session.events),
-                )
-                deliverables = revised
-                session.deliverables = deliverables
-                session.revised = True
+            if _budget_exceeded():
                 session.emit(
-                    "revision",
+                    "plan",
                     step=len(session.events),
                     data={
-                        "previous_score": critic.score,
-                        "weaknesses_addressed": critic.weaknesses,
-                        "deliverables": deliverables.model_dump(),
+                        "time_budget_reached": True,
+                        "message": (
+                            f"Time budget ({int(self.settings.time_budget_seconds)}s) reached; "
+                            "returning best draft without extra critic pass."
+                        ),
                     },
                 )
-                revised_critic = await self._evaluate_with_critic(
+            else:
+                critic = await self._evaluate_with_critic(
                     deliverables,
                     job_url=session.job_url,
                     resume_text=session.resume_text,
@@ -995,53 +923,80 @@ class PlacementAgent:
                     session=session,
                     step=len(session.events),
                 )
-                session.critic = revised_critic
+                session.critic = critic
                 session.emit(
                     "critic_score",
                     step=len(session.events),
-                    data={
-                        **revised_critic.model_dump(),
-                        "after_revision": True,
-                        "previous_score": critic.score,
-                    },
+                    data=critic.model_dump(),
                 )
 
-            # Handle any deadline update that arrived while finish/critic/revision ran.
-            late_days = session.consume_pending_deadline()
-            if late_days is not None:
-                session.deadline_days = late_days
-                updated_plan = await self._replan_prep_plan(
-                    deliverables,
-                    new_deadline_days=late_days,
-                    job_url=session.job_url,
-                    session=session,
-                    step=len(session.events),
-                )
-                deliverables = deliverables.model_copy(update={"prep_plan": updated_plan})
-                session.deliverables = deliverables
-                session.emit(
-                    "replan",
-                    step=len(session.events),
-                    data={
-                        "phase": "post_draft",
-                        "new_deadline_days": late_days,
-                        "prep_plan": updated_plan,
-                    },
-                )
+                if critic.score < self.settings.critic_pass_threshold:
+                    if _budget_exceeded():
+                        session.emit(
+                            "plan",
+                            step=len(session.events),
+                            data={
+                                "time_budget_reached": True,
+                                "message": (
+                                    f"Time budget ({int(self.settings.time_budget_seconds)}s) reached "
+                                    "after critic; returning best draft."
+                                ),
+                            },
+                        )
+                    else:
+                        revised = await self._revise_deliverables(
+                            deliverables,
+                            critic,
+                            resume_text=session.resume_text,
+                            deadline_days=session.deadline_days,
+                            session=session,
+                            step=len(session.events),
+                        )
+                        deliverables = revised
+                        session.deliverables = deliverables
+                        session.revised = True
+                        session.emit(
+                            "revision",
+                            step=len(session.events),
+                            data={
+                                "previous_score": critic.score,
+                                "weaknesses_addressed": critic.weaknesses,
+                                "deliverables": deliverables.model_dump(),
+                            },
+                        )
+                        if _budget_exceeded():
+                            session.emit(
+                                "plan",
+                                step=len(session.events),
+                                data={
+                                    "time_budget_reached": True,
+                                    "message": (
+                                        f"Time budget ({int(self.settings.time_budget_seconds)}s) reached "
+                                        "after revision; returning revised draft."
+                                    ),
+                                },
+                            )
+                        else:
+                            revised_critic = await self._evaluate_with_critic(
+                                deliverables,
+                                job_url=session.job_url,
+                                resume_text=session.resume_text,
+                                deadline_days=session.deadline_days,
+                                session=session,
+                                step=len(session.events),
+                            )
+                            session.critic = revised_critic
+                            session.emit(
+                                "critic_score",
+                                step=len(session.events),
+                                data={
+                                    **revised_critic.model_dump(),
+                                    "after_revision": True,
+                                    "previous_score": critic.score,
+                                },
+                            )
 
-            await asyncio.to_thread(self._persist_deliverables, deliverables, run_output_dir)
-
-            if session.require_approval:
-                session.status = "awaiting_approval"
-                session.emit(
-                    "awaiting_approval",
-                    step=len(session.events),
-                    data={"deliverables": deliverables.model_dump()},
-                )
-                await session._approval_event.wait()
-            else:
-                session.status = "completed"
-
+            session.status = "completed"
             session.emit(
                 "run_completed",
                 step=len(session.events),
@@ -1064,43 +1019,4 @@ class PlacementAgent:
             session.emit("error", step=len(session.events), data=error_data)
             raise
         finally:
-            session.close_streams()
-
-
-class RunManager:
-    """In-memory registry coordinating active and completed agent runs."""
-
-    def __init__(self, agent: PlacementAgent | None = None) -> None:
-        self.agent = agent or PlacementAgent()
-        self.runs: dict[str, RunSession] = {}
-        self._tasks: dict[str, asyncio.Task[Any]] = {}
-
-    def create_run(
-        self,
-        *,
-        job_url: str,
-        resume_text: str,
-        deadline_days: int = DEFAULT_DEADLINE_DAYS,
-        require_approval: bool = False,
-    ) -> RunSession:
-        """Create and register a new RunSession."""
-        run_id = uuid.uuid4().hex
-        session = RunSession(
-            run_id=run_id,
-            job_url=job_url,
-            resume_text=resume_text,
-            deadline_days=deadline_days,
-            require_approval=require_approval,
-        )
-        self.runs[run_id] = session
-        return session
-
-    def start_run(self, session: RunSession) -> asyncio.Task[Any]:
-        """Launch the run asynchronously in the background."""
-        task = asyncio.create_task(self.agent.run(session))
-        self._tasks[session.run_id] = task
-        return task
-
-    def get_run(self, run_id: str) -> RunSession | None:
-        """Retrieve a RunSession by ID."""
-        return self.runs.get(run_id)
+            session.close_stream()

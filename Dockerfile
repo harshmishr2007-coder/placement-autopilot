@@ -12,6 +12,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY public ./public
+COPY api ./api
 
 RUN mkdir -p /app/outputs && chown -R app:app /app
 

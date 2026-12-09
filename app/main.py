@@ -1,7 +1,9 @@
-"""FastAPI application and SSE endpoints for Placement Autopilot."""
+"""Stateless FastAPI application and SSE endpoints for Placement Autopilot."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
 from collections import defaultdict, deque
@@ -9,14 +11,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import APIRouter, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from app.agent import PlacementAgent, RunManager, RunSession
+from app.agent import Deliverables, PlacementAgent, RunSession
 from app.config import (
     DEFAULT_DEADLINE_DAYS,
     MAX_DEADLINE_DAYS,
@@ -26,11 +28,11 @@ from app.config import (
 )
 
 logger = logging.getLogger("placement_autopilot.api")
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
 
 
 class SlidingWindowRateLimiter:
-    """In-memory per-IP sliding-window rate limiter."""
+    """In-memory per-instance sliding-window rate limiter per IP."""
 
     def __init__(self, *, max_requests: int, window_seconds: float = 60.0) -> None:
         self.max_requests = max_requests
@@ -55,7 +57,7 @@ class SlidingWindowRateLimiter:
 
 
 def _get_client_ip(request: Request) -> str:
-    """Resolve client IP for rate limiting without trusting arbitrary extra headers."""
+    """Resolve client IP for rate limiting."""
     forwarded = request.headers.get("x-forwarded-for", "").strip()
     if forwarded:
         first_ip = forwarded.split(",", 1)[0].strip()
@@ -66,8 +68,19 @@ def _get_client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _validate_http_url(value: str) -> str:
+    """Ensure URL is a non-empty http(s) URL within length limits."""
+    cleaned = value.strip()
+    if len(cleaned) > MAX_JOB_URL_CHARS:
+        raise ValueError(f"job_url must be at most {MAX_JOB_URL_CHARS} characters.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("job_url must be a valid http:// or https:// URL.")
+    return cleaned
+
+
 class RunRequest(BaseModel):
-    """Input payload to start a Placement Autopilot run."""
+    """Input payload to start a stateless Placement Autopilot run."""
 
     job_url: str = Field(..., min_length=1, max_length=MAX_JOB_URL_CHARS)
     resume_text: str = Field(..., min_length=10, max_length=MAX_RESUME_CHARS)
@@ -76,22 +89,11 @@ class RunRequest(BaseModel):
         ge=MIN_DEADLINE_DAYS,
         le=MAX_DEADLINE_DAYS,
     )
-    require_approval: bool = Field(
-        default=False,
-        description="If true, pause SSE stream at awaiting_approval until POST /approve.",
-    )
 
     @field_validator("job_url")
     @classmethod
     def validate_http_scheme(cls, value: str) -> str:
-        """Ensure job_url is a non-empty http(s) URL within length limits."""
-        cleaned = value.strip()
-        if len(cleaned) > MAX_JOB_URL_CHARS:
-            raise ValueError(f"job_url must be at most {MAX_JOB_URL_CHARS} characters.")
-        parsed = urlsplit(cleaned)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("job_url must be a valid http:// or https:// URL.")
-        return cleaned
+        return _validate_http_url(value)
 
     @field_validator("resume_text")
     @classmethod
@@ -106,40 +108,60 @@ class RunRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
-    """Payload for approving or rejecting a run's deliverables."""
+    """Stateless payload for acknowledging email approval."""
 
-    run_id: str = Field(..., min_length=1, max_length=128)
+    run_id: str | None = Field(default=None, max_length=128)
     approved: bool = True
     feedback: str = Field(default="", max_length=2000)
 
 
 class UpdateRequest(BaseModel):
-    """Payload for changing the prep-plan deadline mid-run or post-draft."""
+    """Stateless payload carrying current deliverables and a new deadline."""
 
-    run_id: str = Field(..., min_length=1, max_length=128)
+    job_url: str = Field(..., min_length=1, max_length=MAX_JOB_URL_CHARS)
     deadline_days: int = Field(..., ge=MIN_DEADLINE_DAYS, le=MAX_DEADLINE_DAYS)
+    deliverables: Deliverables
+    run_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("job_url")
+    @classmethod
+    def validate_http_scheme(cls, value: str) -> str:
+        return _validate_http_url(value)
 
 
-async def _stream_session_events(
+def _sse_headers(run_id: str) -> dict[str, str]:
+    """Return unbuffered SSE response headers compatible with Vercel and proxies."""
+    return {
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+        "X-Run-ID": run_id,
+    }
+
+
+async def _stream_task_events(
     session: RunSession,
-    queue: Any,
+    coro: Any,
 ) -> AsyncIterator[str]:
-    """Yield SSE-formatted frames for a pre-subscribed RunSession queue."""
+    """Run an agent coroutine concurrently and yield SSE frames as events arrive."""
+    task = asyncio.create_task(coro)
     try:
         while True:
-            event = await queue.get()
+            event = await session.queue.get()
             if event is None:
                 break
             yield event.to_sse()
     finally:
-        if queue in session._subscribers:
-            session._subscribers.remove(queue)
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
 
 
 def create_app(agent: PlacementAgent | None = None) -> FastAPI:
-    """Create and configure the Placement Autopilot FastAPI app."""
-    manager = RunManager(agent=agent)
-    settings = manager.agent.settings
+    """Create and configure the stateless Placement Autopilot FastAPI app."""
+    active_agent = agent or PlacementAgent()
+    settings = active_agent.settings
     limiter = SlidingWindowRateLimiter(
         max_requests=settings.rate_limit_per_minute,
         window_seconds=60.0,
@@ -147,10 +169,10 @@ def create_app(agent: PlacementAgent | None = None) -> FastAPI:
 
     fastapi_app = FastAPI(
         title="Placement Autopilot",
-        description="Autonomous AI agent for job research, tailored application drafts, and interview prep.",
-        version="0.1.0",
+        description="Stateless autonomous AI agent for job research, tailored drafts, and interview prep.",
+        version="0.2.0",
     )
-    fastapi_app.state.run_manager = manager
+    fastapi_app.state.agent = active_agent
     fastapi_app.state.rate_limiter = limiter
 
     fastapi_app.add_middleware(
@@ -185,21 +207,21 @@ def create_app(agent: PlacementAgent | None = None) -> FastAPI:
             content={"detail": sanitized[0]["message"] if sanitized else "Invalid input", "errors": sanitized},
         )
 
-    @fastapi_app.get("/health")
+    router = APIRouter()
+
+    @router.get("/health")
     async def health() -> dict[str, Any]:
         """Return service health and active model configuration (never secrets)."""
-        active_statuses = {"pending", "running", "awaiting_approval"}
-        active_runs = sum(1 for run in manager.runs.values() if run.status in active_statuses)
         return {
             "status": "ok",
             "model": settings.model_primary,
             "fallback_model": settings.model_fallback,
-            "active_runs": active_runs,
+            "stateless": True,
         }
 
-    @fastapi_app.post("/run")
+    @router.post("/run")
     async def start_run(request: Request, payload: RunRequest) -> StreamingResponse:
-        """Start an autonomous agent run and stream step events over SSE."""
+        """Execute a complete stateless agent run and stream step events via SSE."""
         client_ip = _get_client_ip(request)
         allowed, retry_after = limiter.check(client_ip)
         if not allowed:
@@ -209,68 +231,46 @@ def create_app(agent: PlacementAgent | None = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
 
-        session = manager.create_run(
+        session = RunSession(
             job_url=payload.job_url,
             resume_text=payload.resume_text,
             deadline_days=payload.deadline_days,
-            require_approval=payload.require_approval,
         )
-        queue = session.subscribe()
-        stream = _stream_session_events(session, queue)
-        manager.start_run(session)
         return StreamingResponse(
-            stream,
+            _stream_task_events(session, active_agent.run(session)),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Run-ID": session.run_id,
-            },
+            headers=_sse_headers(session.run_id),
         )
 
-    @fastapi_app.post("/approve")
-    async def approve_run(payload: ApproveRequest) -> dict[str, Any]:
-        """Approve or reject deliverables for an existing run."""
-        session = manager.get_run(payload.run_id)
-        if session is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run '{payload.run_id}' not found.",
-            )
-        if session.status == "failed":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Cannot approve a failed run.",
-            )
+    @router.post("/update")
+    async def update_deadline(payload: UpdateRequest) -> StreamingResponse:
+        """Statelessly re-plan deliverables for a new deadline and stream SSE events."""
+        session = RunSession(
+            job_url=payload.job_url,
+            deadline_days=payload.deadline_days,
+            run_id=payload.run_id,
+        )
+        return StreamingResponse(
+            _stream_task_events(session, active_agent.replan_stream(session, payload.deliverables)),
+            media_type="text/event-stream",
+            headers=_sse_headers(session.run_id),
+        )
 
-        session.set_approval(approved=payload.approved, feedback=payload.feedback)
+    @router.post("/approve")
+    async def approve_run(payload: ApproveRequest) -> dict[str, Any]:
+        """Stateless approval acknowledgment endpoint."""
         return {
-            "run_id": session.run_id,
-            "status": session.status,
+            "run_id": payload.run_id or "",
+            "status": "approved" if payload.approved else "rejected",
             "approved": payload.approved,
             "feedback": payload.feedback,
-            "deliverables": session.deliverables.model_dump() if session.deliverables else None,
         }
 
-    @fastapi_app.post("/update")
-    async def update_deadline(payload: UpdateRequest) -> dict[str, Any]:
-        """Update the target deadline (N days) mid-run or post-draft and re-plan."""
-        session = manager.get_run(payload.run_id)
-        if session is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run '{payload.run_id}' not found.",
-            )
-        try:
-            return await manager.agent.update_deadline(session, payload.deadline_days)
-        except RuntimeError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
+    fastapi_app.include_router(router)
+    fastapi_app.include_router(router, prefix="/api")
 
-    if STATIC_DIR.is_dir():
-        fastapi_app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+    if PUBLIC_DIR.is_dir():
+        fastapi_app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="public")
 
     return fastapi_app
 

@@ -224,3 +224,6 @@ __marimo__/
 
 # Generated agent outputs
 outputs/
+
+# Vercel local state
+.vercel/
